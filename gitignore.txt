@@ -1,0 +1,14 @@
+# Папки сборки
+codegentemp/
+CortexM0/
+Export/
+Generated_Source/
+
+# Временные файлы и отчеты
+BUILD.log
+*.cycdx
+*.cyfit
+*.cyprj.*
+*.rpt
+*.svd
+*_timing.html
