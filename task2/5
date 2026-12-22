@@ -1,0 +1,279 @@
+#include "project.h"
+
+#define I2C_TIMEOUT_MS      (5u)
+#define I2C_WAIT_STEP_US    (10u)
+#define I2C_WAIT_STEPS      (500u)    /* 500 * 10 us = 5 ms */
+#define I2C_MAX_PAYLOAD     (16u)
+
+#define USE_REPEATED_START  (1u)
+
+#define LSM_ADDR            (0x6Au)
+#define LSM_REG_WHO_AM_I    (0x0Fu)
+#define LSM_REG_CTRL1_XL    (0x10u)
+#define LSM_REG_CTRL2_G     (0x11u)
+#define LSM_REG_CTRL3_C     (0x12u)
+#define LSM_REG_STATUS      (0x1Eu)
+#define LSM_REG_OUTZ_L_XL   (0x2Cu)
+#define LSM_STATUS_XLDA     (0x01u)
+
+#define SAMPLE_COUNT        (64u)
+
+typedef enum
+{
+    I2C_RES_OK = 0,
+    I2C_RES_NACK,
+    I2C_RES_BUS,
+    I2C_RES_TIMEOUT
+} I2cResult;
+
+static uint8 txBuf[I2C_MAX_PAYLOAD + 1u];
+
+static void Print(const char *text)
+{
+    SW_Tx_UART_PutString(text);
+}
+
+static void PrintHex8(uint8 value)
+{
+    static const char digits[] = "0123456789ABCDEF";
+
+    SW_Tx_UART_PutChar((uint8)digits[value >> 4]);
+    SW_Tx_UART_PutChar((uint8)digits[value & 0x0Fu]);
+}
+
+static void PrintI32(int32 value)
+{
+    char   buf[12];
+    uint8  pos = (uint8)sizeof(buf);
+    uint32 u;
+
+    if (value < 0)
+    {
+        SW_Tx_UART_PutChar((uint8)'-');
+        u = (uint32)(-(value + 1)) + 1u;
+    }
+    else
+    {
+        u = (uint32)value;
+    }
+
+    buf[--pos] = '\0';
+    do
+    {
+        buf[--pos] = (char)('0' + (u % 10u));
+        u /= 10u;
+    } while (u != 0u);
+
+    Print(&buf[pos]);
+}
+
+static I2cResult I2cWaitDone(uint32 doneMask)
+{
+    uint32 steps = I2C_WAIT_STEPS;
+    uint32 status;
+
+    for (;;)
+    {
+        status = I2C_I2CMasterStatus();
+        if (0u != (status & (doneMask | I2C_I2C_MSTAT_ERR_XFER)))
+        {
+            break;
+        }
+        if (steps == 0u)
+        {
+            return I2C_RES_TIMEOUT;
+        }
+        steps--;
+        CyDelayUs(I2C_WAIT_STEP_US);
+    }
+
+    if (0u != (status & I2C_I2C_MSTAT_ERR_ADDR_NAK))
+    {
+        return I2C_RES_NACK;
+    }
+    if (0u != (status & I2C_I2C_MSTAT_ERR_MASK))
+    {
+        return I2C_RES_BUS;
+    }
+    return I2C_RES_OK;
+}
+
+static I2cResult I2cWriteRaw(uint8 addr, uint8 *data, uint32 len, uint32 mode)
+{
+    (void)I2C_I2CMasterClearStatus();
+    if (I2C_I2C_MSTR_NO_ERROR != I2C_I2CMasterWriteBuf(addr, data, len, mode))
+    {
+        return I2C_RES_BUS;
+    }
+    return I2cWaitDone(I2C_I2C_MSTAT_WR_CMPLT);
+}
+
+static I2cResult I2cReadRaw(uint8 addr, uint8 *data, uint32 len, uint32 mode)
+{
+    (void)I2C_I2CMasterClearStatus();
+    if (I2C_I2C_MSTR_NO_ERROR != I2C_I2CMasterReadBuf(addr, data, len, mode))
+    {
+        return I2C_RES_BUS;
+    }
+    return I2cWaitDone(I2C_I2C_MSTAT_RD_CMPLT);
+}
+
+static I2cResult I2cWriteReg8(uint8 addr, uint8 reg, uint8 value)
+{
+    txBuf[0] = reg;
+    txBuf[1] = value;
+    return I2cWriteRaw(addr, txBuf, 2u, I2C_I2C_MODE_COMPLETE_XFER);
+}
+
+static I2cResult I2cReadReg(uint8 addr, uint8 reg, uint8 *data, uint8 len)
+{
+    I2cResult result;
+
+    txBuf[0] = reg;
+
+#if USE_REPEATED_START
+    result = I2cWriteRaw(addr, txBuf, 1u, I2C_I2C_MODE_NO_STOP);
+    if (result == I2C_RES_OK)
+    {
+        result = I2cReadRaw(addr, data, len, I2C_I2C_MODE_REPEAT_START);
+    }
+#else
+    result = I2cWriteRaw(addr, txBuf, 1u, I2C_I2C_MODE_COMPLETE_XFER);
+    if (result == I2C_RES_OK)
+    {
+        result = I2cReadRaw(addr, data, len, I2C_I2C_MODE_COMPLETE_XFER);
+    }
+#endif
+    return result;
+}
+
+static int16 S16Le(const uint8 *p)
+{
+    return (int16)(((uint16)p[1] << 8) | p[0]);
+}
+
+/* Ініціалізація LSM6DS3TR-C з вибором ODR та паузою 300 мс */
+static void LsmInit(uint8 ctrl1XlValue)
+{
+    uint8 ctrl = 0u;
+    uint8 tries;
+
+    (void)I2cWriteReg8(LSM_ADDR, LSM_REG_CTRL3_C, 0x01u);     /* SW_RESET */
+    for (tries = 0u; tries < 20u; tries++)
+    {
+        CyDelay(1u);
+        if (I2cReadReg(LSM_ADDR, LSM_REG_CTRL3_C, &ctrl, 1u) == I2C_RES_OK)
+        {
+            if (0u == (ctrl & 0x01u))
+            {
+                break;
+            }
+        }
+    }
+
+    (void)I2cWriteReg8(LSM_ADDR, LSM_REG_CTRL3_C, 0x04u);     /* IF_INC = 1, BDU = 0 */
+    (void)I2cWriteReg8(LSM_ADDR, LSM_REG_CTRL2_G, 0x00u);     /* Гіроскоп вимкнено */
+    (void)I2cWriteReg8(LSM_ADDR, LSM_REG_CTRL1_XL, ctrl1XlValue); /* ODR + діапазон +-2g */
+    CyDelay(300u);                                            /* Очікування стабілізації 300 мс */
+}
+
+static void RunOdrTest(const char *label, uint8 ctrl1XlValue)
+{
+    int16  samples[SAMPLE_COUNT];
+    uint8  count = 0u;
+    uint8  status = 0u;
+    uint8  raw[2];
+    uint32 guard = 0u;
+    int32  sum = 0;
+    int16  minVal = 32767;
+    int16  maxVal = -32768;
+    int16  spanRaw;
+    int32  meanRaw, meanMg, spanMg;
+    uint8  i;
+
+    /* 1. Налаштовуємо ODR і чекаємо 300 мс */
+    LsmInit(ctrl1XlValue);
+
+    /* 2. Збираємо 64 нових вимірювання за бітом XLDA (біт 0 у 0x1E) */
+    while ((count < SAMPLE_COUNT) && (guard < 50000u))
+    {
+        guard++;
+        if (I2cReadReg(LSM_ADDR, LSM_REG_STATUS, &status, 1u) == I2C_RES_OK)
+        {
+            if (0u != (status & LSM_STATUS_XLDA))
+            {
+                Pin_Mark_Write(1u);
+                if (I2cReadReg(LSM_ADDR, LSM_REG_OUTZ_L_XL, raw, 2u) == I2C_RES_OK)
+                {
+                    samples[count] = S16Le(raw);
+                    count++;
+                    guard = 0u;
+                }
+                Pin_Mark_Write(0u);
+            }
+        }
+    }
+
+    if (count < SAMPLE_COUNT)
+    {
+        Print(label);
+        Print(": I2C ERROR\r\n");
+        return;
+    }
+
+    /* 3. Рахуємо середнє та розмах */
+    for (i = 0u; i < SAMPLE_COUNT; i++)
+    {
+        int16 v = samples[i];
+        if (v < minVal) { minVal = v; }
+        if (v > maxVal) { maxVal = v; }
+        sum += (int32)v;
+    }
+
+    meanRaw = sum / (int32)SAMPLE_COUNT;
+    spanRaw = maxVal - minVal;
+    meanMg  = (meanRaw * 61) / 1000;
+    spanMg  = ((int32)spanRaw * 61) / 1000;
+
+    /* 4. Виводимо результат */
+    Print(label);
+    Print(": Z mean ");
+    PrintI32(meanMg);
+    Print(" mg, span ");
+    PrintI32(spanRaw);
+    Print(" LSB (");
+    PrintI32(spanMg);
+    Print(" mg)\r\n");
+}
+
+int main(void)
+{
+    uint8 whoAmI = 0u;
+
+    CyGlobalIntEnable;
+    Pin_Mark_Write(0u);
+    SW_Tx_UART_Start();
+    I2C_Start();
+
+    Print("\r\n=== Variant 1: Accel Z Noise vs ODR ===\r\n");
+
+    if (I2cReadReg(LSM_ADDR, LSM_REG_WHO_AM_I, &whoAmI, 1u) == I2C_RES_OK)
+    {
+        Print("LSM WHO_AM_I: 0x");
+        PrintHex8(whoAmI);
+        Print("\r\n");
+    }
+    else
+    {
+        Print("LSM WHO_AM_I: BUS/TIMEOUT (perevirte P4_0/P4_1 ta zhyvlennya)\r\n");
+    }
+
+    for (;;)
+    {
+        RunOdrTest("ODR 12.5 Hz", 0x10u);
+        RunOdrTest("ODR 104 Hz ", 0x40u);
+        RunOdrTest("ODR 416 Hz ", 0x60u);
+        Print("\r\n");
+        CyDelay(2000u);
+    }
+}
